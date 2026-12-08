@@ -1,5 +1,5 @@
 // DICA REMATES · guarda la app en el celular para que abra rápido con datos móviles
-const CACHE = 'dica-remates-v17';
+const CACHE = 'dica-remates-v19';
 const BASE = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 // Archivos que no cambian: Firebase, letras y escudos (se sirven desde el celular)
 const FIJOS = ['www.gstatic.com', 'fonts.googleapis.com', 'fonts.gstatic.com', 'a.espncdn.com'];
