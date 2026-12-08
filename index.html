@@ -301,6 +301,8 @@ const MAX_DISP = 2;
 const DEMO = false;
 const TZ = 'America/Mexico_City';
 const ESPN = 'https://site.api.espn.com/apis/site/v2/sports/soccer/';
+// Dirección de respaldo de ESPN: se usa sola si la principal bloquea la conexión (Acceso denegado)
+const ESPN_ALT = 'https://site.web.api.espn.com/apis/site/v2/sports/soccer/';
 
 const LIGAS = [
   {id:'mex.1', n:'Liga MX', c:'MX'},
@@ -458,29 +460,40 @@ function cGet(k){ return ALMACEN.mem.has(k) ? ALMACEN.mem.get(k) : null; }
 function cSet(k, v){ ALMACEN.mem.set(k, v); if (!ALMACEN.db) return lsSet(k, v); try { ALMACEN.db.transaction('kv', 'readwrite').objectStore('kv').put(v, k); } catch(e){} }
 function cDel(k){ ALMACEN.mem.delete(k); try { if (ALMACEN.db) ALMACEN.db.transaction('kv', 'readwrite').objectStore('kv').delete(k); } catch(e){} }
 // Pide a ESPN con límite de tiempo y reintentos (ESPN a veces tarda, corta o limita si se piden muchos días)
+let usarAlt = false;
+function altActivo(){ if (usarAlt) return true; try { const v = JSON.parse(localStorage.getItem('dr_alt') || '0'); return v && Date.now() < v; } catch(e){ return false; } }
+function activarAlt(){ usarAlt = true; try { localStorage.setItem('dr_alt', JSON.stringify(Date.now() + 12*3600e3)); } catch(e){} }
+async function pedirUna(url){
+  const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const to = ctl ? setTimeout(() => ctl.abort(), 9000) : null;
+  try {
+    const r = await fetch(url, {cache:'no-store', signal: ctl ? ctl.signal : undefined});
+    if (!r.ok) return {status:r.status};
+    try { return {ok:true, data: await r.json()}; } catch(e){ return {status:0, msg:'respuesta incompleta de ESPN'}; }
+  } catch(e){ return {status:0, msg: e && e.name === 'AbortError' ? 'ESPN tardó demasiado' : 'sin conexión con ESPN', red:true}; }
+  finally { if (to) clearTimeout(to); }
+}
 async function getJSON(url, intentos){
-  intentos = intentos || 3; let ult = null;
+  intentos = intentos || 2; let ult = null;
+  const corto = u => u.replace(ESPN, '').replace(ESPN_ALT, '');
   for (let k = 0; k < intentos; k++){
-    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const to = ctl ? setTimeout(() => ctl.abort(), 15000) : null;
-    let r = null;
-    try { r = await fetch(url, {cache:'no-store', signal: ctl ? ctl.signal : undefined}); }
-    catch(e){ ult = new Error(e && e.name === 'AbortError' ? 'ESPN tardó demasiado' : 'sin conexión con ESPN'); }
-    finally { if (to) clearTimeout(to); }
-    if (r){
-      if (r.ok){ try { return await r.json(); } catch(e){ ult = new Error('respuesta incompleta de ESPN'); } }
-      else {
-        ult = new Error('HTTP ' + r.status + ' en ' + url.replace(ESPN, ''));
-        if (r.status < 500 && r.status !== 429 && r.status !== 408) throw ult; // error definitivo: no se reintenta
-      }
+    const alt = altActivo() && url.startsWith(ESPN);
+    const r = await pedirUna(alt ? url.replace(ESPN, ESPN_ALT) : url);
+    if (r.ok) return r.data;
+    // Bloqueo de la dirección principal (403 o conexión rechazada): se cambia a la de respaldo y se reintenta de inmediato
+    if (!alt && url.startsWith(ESPN) && (r.status === 403 || r.red)){
+      const r2 = await pedirUna(url.replace(ESPN, ESPN_ALT));
+      if (r2.ok){ activarAlt(); return r2.data; }
     }
+    ult = new Error(r.msg || ('HTTP ' + r.status + ' en ' + corto(url)));
+    if (r.status && r.status < 500 && r.status !== 429 && r.status !== 408) throw ult; // error definitivo: no se reintenta
     if (k < intentos - 1) await new Promise(res => setTimeout(res, 700 * (k + 1) + Math.random() * 400));
   }
   throw ult;
 }
-async function pool(items, n, fn, alAvanzar){
+async function pool(items, n, fn, alAvanzar, parar){
   let i = 0, hechos = 0;
-  const trab = async () => { while (i < items.length){ const it = items[i++]; await fn(it); hechos++; if (alAvanzar) alAvanzar(hechos, items.length); } };
+  const trab = async () => { while (i < items.length && !(parar && parar())){ const it = items[i++]; await fn(it); hechos++; if (alAvanzar) alAvanzar(hechos, items.length); } };
   await Promise.all(Array.from({length: Math.min(n, items.length)}, trab));
 }
 function deviceId(){
@@ -540,7 +553,7 @@ async function cargarLiga(liga, forzar){
   // ESPN no acepta rangos de fechas en fútbol: se lee el calendario de la liga y se baja día por día
   const h = hoyKey(), desde = ymd(sumarDias(h,-80)), hasta = ymd(sumarDias(h,8));
   // Si la portada de la liga falla (o ya muestra la temporada siguiente), se revisa la ventana completa día por día
-  let j = {}; try { j = await getJSON(`${ESPN}${liga}/scoreboard`); } catch(e){ j = {}; }
+  let j = {}; try { j = await getJSON(`${ESPN}${liga}/scoreboard`, 1); } catch(e){ j = {}; }
   const fechas = new Set(), add = iso => { if (iso) fechas.add(String(iso).slice(0,10).replace(/-/g,'')); };
   // Torneos UEFA dan rangos de meses (fase de liga, octavos...): se revisa cada día del rango que cae en la ventana
   const aFecha = k => new Date(k.slice(0,4) + '-' + k.slice(4,6) + '-' + k.slice(6,8) + 'T12:00:00Z');
@@ -560,29 +573,36 @@ async function cargarLiga(liga, forzar){
   const cerrado = ymd(sumarDias(h, -2)), viejo = ymd(sumarDias(h, -10)), pedir = [];
   dias.forEach(d => { const c = d <= cerrado ? cGet('dr_d2_' + liga + '_' + d) : null;
     if (c) c.forEach(p => eventos.set(p.id, p)); else pedir.push(d); });
-  const fallidos = [];
+  const fallidos = [], t0 = Date.now(), TOPE = 35e3; let bien = 0;
+  // Si ESPN no contesta los primeros días o la liga pasa de 35 s, se deja de esperar y se sigue con lo que haya
+  const parar = () => (fallidos.length >= 6 && bien === 0) || Date.now() - t0 > TOPE;
   const bajarDia = async d => {
     try {
-      const r = await getJSON(`${ESPN}${liga}/scoreboard?dates=${d}`);
+      const r = await getJSON(`${ESPN}${liga}/scoreboard?dates=${d}`, bien > 0 ? 2 : 1);
       const ps = (r.events || []).map(e => parseEvento(e, liga)).filter(Boolean);
       ps.forEach(p => eventos.set(p.id, p));
       if (d <= cerrado && (ps.length || d < viejo) && ps.every(p => p.estado === 'post' || p.estado === 'canc')) cSet('dr_d2_' + liga + '_' + d, ps.map(p => Object.assign({}, p, {stats:null})));
-      return true;
+      bien++; return true;
     } catch(e){ return false; }
   };
-  await pool(pedir, 6, async d => { if (!(await bajarDia(d))) fallidos.push(d); },
-    (n, t) => { S.progreso = `Bajando ${nombreLiga(liga)} ${n}/${t}…`; const e = $('#progreso'); if (e) e.textContent = S.progreso; });
+  // Primero hoy y los días cercanos, luego el historial
+  const hoyN = ymd(h); pedir.sort((a, b) => Math.abs(aFecha(a) - aFecha(hoyN)) - Math.abs(aFecha(b) - aFecha(hoyN)));
+  await pool(pedir, 4, async d => { if (!(await bajarDia(d))) fallidos.push(d); },
+    (n, t) => { S.progreso = `Bajando ${nombreLiga(liga)} ${n}/${t}…`; const e = $('#progreso'); if (e) e.textContent = S.progreso; }, parar);
   // Segunda vuelta, más despacio, solo con los días que fallaron
-  let siguen = 0;
-  if (fallidos.length) await pool(fallidos, 2, async d => { if (!(await bajarDia(d))) siguen++; });
-  if (pedir.length && siguen === pedir.length && !eventos.size){
+  let siguen = fallidos.length;
+  if (fallidos.length && bien > 0 && Date.now() - t0 < TOPE){ siguen = 0;
+    await pool(fallidos.slice(), 2, async d => { if (!(await bajarDia(d))) siguen++; }, null, () => Date.now() - t0 > TOPE + 10e3); }
+  const incompleto = Date.now() - t0 > TOPE || siguen > 0;
+  if (pedir.length && bien === 0 && !eventos.size){
     if (c && c.p && c.p.length){ c.p.forEach(guardar); S.cargadas[liga] = true; return; } // sin red: usa lo último guardado
     throw new Error('ESPN no respondió para ' + nombreLiga(liga));
   }
   const lista = [...eventos.values()];
   lista.forEach(guardar);
-  cSet(key, {t:Date.now(), p:lista});
-  S.cargadas[liga] = true;
+  if (!incompleto) cSet(key, {t:Date.now(), p:lista});
+  S.cargadas[liga] = !incompleto;
+  if (bien === 0 && pedir.length) throw new Error('ESPN no respondió para ' + nombreLiga(liga));
 }
 async function statsDeResumen(p){
   const j = await getJSON(`${ESPN}${p.liga}/summary?event=${p.id}`);
@@ -601,11 +621,14 @@ async function asegurarStats(ids){
   const pend = new Set();
   ids.forEach(id => ultimos(id, N_ULTIMOS + 2).forEach(p => { if (!p.stats && !p.sinStats) pend.add(p); }));
   if (!pend.size) return;
-  await pool([...pend], 12, p => statsDeResumen(p).catch(() => { p.sinStats = true; }), (h,t) => {
+  const t0 = Date.now();
+  await pool([...pend], 6, p => statsDeResumen(p).catch(() => { p.sinStats = true; }), (h,t) => {
     S.progreso = `Bajando estadísticas ${h}/${t}…`; const e = $('#progreso'); if (e) e.textContent = S.progreso;
-  });
+  }, () => Date.now() - t0 > 45e3);
   S.progreso = '';
 }
+// Cada liga tiene 60 s como máximo: si ESPN se traba con una, las demás siguen
+const ligaConTope = l => Promise.race([prepararLiga(l), new Promise((_, no) => setTimeout(() => no(new Error(nombreLiga(l) + ' tardó demasiado')), 60e3))]);
 async function prepararLiga(liga){
   await cargarLiga(liga);
   if (liga.startsWith('uefa.')) await Promise.all(APOYO.map(l => cargarLiga(l).catch(() => {})));
@@ -656,7 +679,7 @@ async function leerEstadoPub(dia){
 async function publicarDia(){
   const dia = S.dia; S.cargando = true; S.progreso = 'Bajando las 8 ligas de ESPN…'; render();
   try {
-    await Promise.all(LIGAS.map(l => prepararLiga(l.id).catch(() => {})));
+    await Promise.all(LIGAS.map(l => ligaConTope(l.id).catch(() => {})));
     const ps = partidosDelDia('todas', dia);
     const ids = new Set(); ps.forEach(p => { ids.add(p.local.id); ids.add(p.visita.id); });
     await asegurarStats([...ids]);
@@ -726,7 +749,7 @@ function render(){
     <div class="usuario"><span>${esc(nombre)}${S.perfil && S.perfil.vence && !S.perfil.equipo ? ' · vence ' + esc(S.perfil.vence) : ''}</span>
       ${DEMO ? '' : '<button onclick="salir()">Salir</button>'}</div>
   </div></header>
-  <div class="wrap">${cuerpo}<div class="firma">By: Ricardo Dionicio · datos de ESPN · las proyecciones son estimaciones, no garantías · v17</div></div>
+  <div class="wrap">${cuerpo}<div class="firma">By: Ricardo Dionicio · datos de ESPN · las proyecciones son estimaciones, no garantías · v19</div></div>
   <nav class="vidrio"><div class="in">
     <button class="${S.vista==='partidos'||S.vista==='detalle'?'on':''}" onclick="ir('partidos')">Partidos</button>
     ${S.esAdmin ? `<button class="${S.vista==='picks'?'on':''}" onclick="ir('picks')">Picks</button>` : ''}
@@ -915,7 +938,7 @@ async function cargarPicksVista(){
 async function generarPicks(){
   S.cargando = true; S.progreso = 'Cargando las 8 ligas…'; render();
   try {
-    await Promise.all(LIGAS.map(l => prepararLiga(l.id).catch(() => {})));
+    await Promise.all(LIGAS.map(l => ligaConTope(l.id).catch(() => {})));
     const ps = partidosDelDia('todas', S.dia).filter(p => p.estado === 'pre');
     const ids = new Set(); ps.forEach(p => { ids.add(p.local.id); ids.add(p.visita.id); });
     await asegurarStats([...ids]);
@@ -1246,7 +1269,7 @@ async function cargarVista(){
     }
     const ligas = S.liga === 'todas' ? LIGAS.map(l => l.id) : [S.liga];
     // Una liga caída ya no tumba a las demás
-    const res = await Promise.allSettled(ligas.map(l => prepararLiga(l)));
+    const res = await Promise.allSettled(ligas.map(ligaConTope));
     const malas = res.map((r, i) => r.status === 'rejected' ? ligas[i] : null).filter(Boolean);
     if (malas.length === ligas.length) throw res[0].reason;
     S.aviso = malas.length ? 'No cargó: ' + malas.map(nombreLiga).join(', ') : '';
@@ -1268,7 +1291,7 @@ function pantalla(titulo, texto, botones){
     ${titulo ? `<h2 class="e3">${esc(titulo)}</h2>` : ''}
     ${texto ? `<p class="e3">${texto}</p>` : ''}
     ${botones || ''}
-    <div class="firma">By: Ricardo Dionicio · GROUP DICA · v17</div></div>`;
+    <div class="firma">By: Ricardo Dionicio · GROUP DICA · v19</div></div>`;
 }
 const TICKER = [['8 ligas', 'Liga MX, Premier, LaLiga, Serie A, MLS y torneos UEFA'], ['Líneas .5', 'listas para comparar con tu casa de apuestas'], ['Récord real', 'cada pick se califica con los remates de ESPN']];
 function iniciarTicker(){
