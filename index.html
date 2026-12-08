@@ -307,20 +307,23 @@ const LIGAS = [
   {id:'eng.1', n:'Premier League', c:'ING'},
   {id:'esp.1', n:'LaLiga', c:'ESP'},
   {id:'ita.1', n:'Serie A', c:'ITA'},
+  {id:'ger.1', n:'Bundesliga', c:'ALE'},
+  {id:'fra.1', n:'Ligue 1', c:'FRA'},
+  {id:'por.1', n:'Liga Portugal', c:'POR'},
   {id:'usa.1', n:'MLS', c:'MLS'},
   {id:'uefa.champions', n:'Champions League', c:'UCL'},
   {id:'uefa.europa', n:'Europa League', c:'UEL'},
   {id:'uefa.europa.conf', n:'Conference League', c:'UECL'}
 ];
 // Ligas de apoyo: solo se cargan para tener historial de equipos que juegan torneos UEFA
-const APOYO = ['ger.1','fra.1','por.1','ned.1'];
+const APOYO = ['ger.1','fra.1','por.1','ned.1']; // alemana, francesa y portuguesa también son ligas visibles
 const nombreLiga = id => (LIGAS.find(l => l.id === id) || {n:id}).n;
 
 /* ---------- 2. MODELO DE PROYECCIÓN ---------- */
 // ==MODELO==
 // Promedio base de remates por equipo por partido [totales, a puerta]; se reemplaza poco a poco con los datos reales
 const BASE = {
-  'mex.1':[12.3,4.2], 'eng.1':[12.6,4.3], 'esp.1':[11.9,4.0], 'ita.1':[12.8,4.2], 'usa.1':[12.7,4.4],
+  'mex.1':[12.3,4.2], 'eng.1':[12.6,4.3], 'esp.1':[11.9,4.0], 'ita.1':[12.8,4.2], 'usa.1':[12.7,4.4], 'ger.1':[13.0,4.6], 'fra.1':[12.2,4.2], 'por.1':[12.0,4.1],
   'uefa.champions':[12.6,4.5], 'uefa.europa':[12.4,4.3], 'uefa.europa.conf':[12.5,4.3], def:[12.4,4.3]
 };
 const N_ULTIMOS = 10;   // partidos recientes que se usan por equipo
@@ -532,7 +535,7 @@ function guardar(p){
 }
 async function cargarLiga(liga, forzar){
   if (S.cargadas[liga] && !forzar) return;
-  const key = 'dr_sb3_' + liga, c = cGet(key);
+  const key = 'dr_sb4_' + liga, c = cGet(key);
   if (!forzar && c && Date.now() - c.t < 30*60e3){ c.p.forEach(guardar); S.cargadas[liga] = true; return; }
   // ESPN no acepta rangos de fechas en fútbol: se lee el calendario de la liga y se baja día por día
   const h = hoyKey(), desde = ymd(sumarDias(h,-80)), hasta = ymd(sumarDias(h,8));
@@ -547,13 +550,15 @@ async function cargarLiga(liga, forzar){
     for (let d = aFecha(d0); d <= aFecha(d1); d.setUTCDate(d.getUTCDate() + 1)) add(d.toISOString()); };
   const cal = ((j.leagues || [])[0] || {}).calendar || [];
   cal.forEach(c => { if (typeof c === 'string') add(c); else { rango(c.startDate, c.endDate); (c.entries || []).forEach(e => rango(e.startDate, e.endDate)); } });
+  // Liguillas, finales y fases de copa a veces no vienen en el calendario: los días cercanos se revisan siempre
+  for (let d = aFecha(ymd(sumarDias(h,-10))); d <= aFecha(hasta); d.setUTCDate(d.getUTCDate() + 1)) add(d.toISOString());
   let dias = [...fechas].filter(d => d >= desde && d <= hasta).sort();
   // Calendario vacío, de otra temporada o con otro formato: se piden todos los días de la ventana
-  if (dias.length < 5){ const todos = new Set(dias); for (let d = aFecha(desde); d <= aFecha(hasta); d.setUTCDate(d.getUTCDate() + 1)) todos.add(d.toISOString().slice(0,10).replace(/-/g,'')); dias = [...todos].sort(); }
+  if (dias.length < 25){ const todos = new Set(dias); for (let d = aFecha(desde); d <= aFecha(hasta); d.setUTCDate(d.getUTCDate() + 1)) todos.add(d.toISOString().slice(0,10).replace(/-/g,'')); dias = [...todos].sort(); }
   const eventos = new Map(); (j.events || []).map(e => parseEvento(e, liga)).filter(Boolean).forEach(p => eventos.set(p.id, p));
   // Los días ya terminados no cambian: se guardan en el celular y no se vuelven a pedir a ESPN
-  const cerrado = ymd(sumarDias(h, -2)), pedir = [];
-  dias.forEach(d => { const c = d <= cerrado ? cGet('dr_d_' + liga + '_' + d) : null;
+  const cerrado = ymd(sumarDias(h, -2)), viejo = ymd(sumarDias(h, -10)), pedir = [];
+  dias.forEach(d => { const c = d <= cerrado ? cGet('dr_d2_' + liga + '_' + d) : null;
     if (c) c.forEach(p => eventos.set(p.id, p)); else pedir.push(d); });
   const fallidos = [];
   const bajarDia = async d => {
@@ -561,7 +566,7 @@ async function cargarLiga(liga, forzar){
       const r = await getJSON(`${ESPN}${liga}/scoreboard?dates=${d}`);
       const ps = (r.events || []).map(e => parseEvento(e, liga)).filter(Boolean);
       ps.forEach(p => eventos.set(p.id, p));
-      if (d <= cerrado && ps.every(p => p.estado === 'post' || p.estado === 'canc')) cSet('dr_d_' + liga + '_' + d, ps.map(p => Object.assign({}, p, {stats:null})));
+      if (d <= cerrado && (ps.length || d < viejo) && ps.every(p => p.estado === 'post' || p.estado === 'canc')) cSet('dr_d2_' + liga + '_' + d, ps.map(p => Object.assign({}, p, {stats:null})));
       return true;
     } catch(e){ return false; }
   };
@@ -721,7 +726,7 @@ function render(){
     <div class="usuario"><span>${esc(nombre)}${S.perfil && S.perfil.vence && !S.perfil.equipo ? ' · vence ' + esc(S.perfil.vence) : ''}</span>
       ${DEMO ? '' : '<button onclick="salir()">Salir</button>'}</div>
   </div></header>
-  <div class="wrap">${cuerpo}<div class="firma">By: Ricardo Dionicio · datos de ESPN · las proyecciones son estimaciones, no garantías · v16</div></div>
+  <div class="wrap">${cuerpo}<div class="firma">By: Ricardo Dionicio · datos de ESPN · las proyecciones son estimaciones, no garantías · v17</div></div>
   <nav class="vidrio"><div class="in">
     <button class="${S.vista==='partidos'||S.vista==='detalle'?'on':''}" onclick="ir('partidos')">Partidos</button>
     ${S.esAdmin ? `<button class="${S.vista==='picks'?'on':''}" onclick="ir('picks')">Picks</button>` : ''}
@@ -1222,7 +1227,7 @@ async function guardarConfig(){
 function ir(v){ S.vista = v; S._anim = true; render(); window.scrollTo(0,0); if (v === 'partidos') cargarVista(); if (v === 'record') cargarRecord(); if (v === 'picks') cargarPicksVista(); }
 function elegirLiga(l){ S.liga = l; cargarVista(); }
 function elegirDia(d){ S.dia = d; if (S.vista === 'picks') render(); else cargarVista(); }
-function recargar(){ Object.keys(S.cargadas).forEach(k => { delete S.cargadas[k]; cDel('dr_sb3_' + k); }); cargarVista(); }
+function recargar(){ Object.keys(S.cargadas).forEach(k => { delete S.cargadas[k]; cDel('dr_sb4_' + k); }); cargarVista(); }
 async function abrir(id){
   const p = S.partidos.get(id); S.detalle = id; S.vista = 'detalle'; S.tipoDet = 'tt'; S.casaQuien = 'total'; S._anim = true;
   if (!S.esAdmin || p._pub){ render(); window.scrollTo(0,0); return; }
@@ -1237,7 +1242,7 @@ async function cargarVista(){
     if (!DEMO){
       await leerJornada(S.dia); const j = S.jornadas[S.dia];
       S.estadoPub[S.dia] = j ? {t:j.actualizado, n:(j.partidos || []).length} : null;
-      if (j){ if (mio === turno){ S.cargando = false; S._anim = true; render(); } return; }
+      if (j && partidosDelDia(S.liga, S.dia).length){ if (mio === turno){ S.cargando = false; S._anim = true; render(); } return; }
     }
     const ligas = S.liga === 'todas' ? LIGAS.map(l => l.id) : [S.liga];
     // Una liga caída ya no tumba a las demás
@@ -1263,7 +1268,7 @@ function pantalla(titulo, texto, botones){
     ${titulo ? `<h2 class="e3">${esc(titulo)}</h2>` : ''}
     ${texto ? `<p class="e3">${texto}</p>` : ''}
     ${botones || ''}
-    <div class="firma">By: Ricardo Dionicio · GROUP DICA · v16</div></div>`;
+    <div class="firma">By: Ricardo Dionicio · GROUP DICA · v17</div></div>`;
 }
 const TICKER = [['8 ligas', 'Liga MX, Premier, LaLiga, Serie A, MLS y torneos UEFA'], ['Líneas .5', 'listas para comparar con tu casa de apuestas'], ['Récord real', 'cada pick se califica con los remates de ESPN']];
 function iniciarTicker(){
